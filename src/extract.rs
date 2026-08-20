@@ -58,6 +58,21 @@ fn patterns() -> &'static Patterns {
 /// How many lines after a panic header are folded into its signature.
 const SIGNATURE_CONTEXT_LINES: usize = 3;
 
+/// How much of that context is kept.
+///
+/// A panic inside a terminal-rendering test prints a whole frame, which is
+/// hundreds of columns wide and can carry timings or counters that differ
+/// between runs. The first part of the message is what identifies the failure;
+/// the rest is only noise for this purpose.
+const SIGNATURE_CONTEXT_CHARS: usize = 200;
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((byte, _)) => format!("{}…", &s[..byte]),
+    }
+}
+
 /// Parse a raw CI job log into the set of failures it reports.
 pub fn extract(log: &str) -> Failures {
     let p = patterns();
@@ -97,7 +112,7 @@ pub fn extract(log: &str) -> Failures {
                 .collect();
             if !context.is_empty() {
                 signature.push_str(" | ");
-                signature.push_str(&context.join(" "));
+                signature.push_str(&truncate_chars(&context.join(" "), SIGNATURE_CONTEXT_CHARS));
             }
             out.signatures.insert(signature);
         }
@@ -180,6 +195,27 @@ index out of bounds";
         // it as a failure reported twelve failures where there were eleven.
         let log = "        LEAK [   0.247s] (10966/12749) codewhale-tui tui::ui::tests::launcher";
         assert!(extract(log).is_empty(), "{:?}", extract(log));
+    }
+
+    #[test]
+    fn a_very_wide_panic_message_is_truncated() {
+        // A panic inside a terminal-rendering test prints an entire frame.
+        let wide = "x".repeat(5_000);
+        let log = format!("thread 'a' panicked at src/x.rs:1:1:\n{wide}");
+        let sig = extract(&log).signatures.into_iter().next().unwrap();
+        assert!(
+            sig.chars().count() < 300,
+            "signature was {} chars",
+            sig.chars().count()
+        );
+        assert!(sig.starts_with("src/x.rs:1:1 | "), "{sig}");
+    }
+
+    #[test]
+    fn truncation_does_not_split_a_multibyte_character() {
+        let log = format!("thread 'a' panicked at src/x.rs:1:1:\n{}", "字".repeat(500));
+        let sig = extract(&log).signatures.into_iter().next().unwrap();
+        assert!(sig.ends_with('…'), "{sig}");
     }
 
     #[test]

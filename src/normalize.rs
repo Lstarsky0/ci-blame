@@ -38,10 +38,14 @@ fn patterns() -> &'static Patterns {
         finished_in: Regex::new(r"finished in \d+\.\d+s").unwrap(),
         // macOS `TMPDIR` lives under `/var/folders`, which is a symlink to
         // `/private/var/folders`, so the same directory prints both ways.
-        unix_temp: Regex::new(r"(?:/private)?(?:/var/folders/[^\s\)\]\}'\x22]*|/tmp/[^\s\)\]\}'\x22]*)")
-            .unwrap(),
-        windows_temp: Regex::new(r"(?i)[A-Z]:\\+Users\\+[^\\]+\\+AppData\\+Local\\+Temp\\+[^\s\)\]\}'\x22]*")
-            .unwrap(),
+        unix_temp: Regex::new(
+            r"(?:/private)?(?:/var/folders/[^\s\)\]\}'\x22]*|/tmp/[^\s\)\]\}'\x22]*)",
+        )
+        .unwrap(),
+        windows_temp: Regex::new(
+            r"(?i)[A-Z]:\\+Users\\+[^\\]+\\+AppData\\+Local\\+Temp\\+[^\s\)\]\}'\x22]*",
+        )
+        .unwrap(),
         hex_address: Regex::new(r"0x[0-9a-fA-F]{4,}").unwrap(),
     })
 }
@@ -81,15 +85,20 @@ mod tests {
     #[test]
     fn keeps_the_thread_name_but_drops_its_id() {
         let a = normalize_line("thread 'commands::tests::a' (161254) panicked at src/lib.rs:1:1:");
-        let b = normalize_line("thread 'commands::tests::a' (44562185) panicked at src/lib.rs:1:1:");
+        let b =
+            normalize_line("thread 'commands::tests::a' (44562185) panicked at src/lib.rs:1:1:");
         assert_eq!(a, b);
-        assert!(a.contains("commands::tests::a"), "thread name must survive: {a}");
+        assert!(
+            a.contains("commands::tests::a"),
+            "thread name must survive: {a}"
+        );
     }
 
     #[test]
     fn collapses_the_two_spellings_of_a_macos_temp_dir() {
         // The same directory, printed on either side of the /var symlink.
-        let a = normalize_line("left: Some(\"/private/var/folders/rr/74bm/T/.tmpE08cKR/AGENTS.md\")");
+        let a =
+            normalize_line("left: Some(\"/private/var/folders/rr/74bm/T/.tmpE08cKR/AGENTS.md\")");
         let b = normalize_line("left: Some(\"/var/folders/df/djsx/T/.tmpfAJVKt/AGENTS.md\")");
         assert_eq!(a, b);
     }
@@ -114,7 +123,10 @@ mod tests {
         let got = normalize_line(
             "2026-08-20T05:51:59.6057230Z     thread 'a' (12) panicked at crates/tui/src/commands/mod.rs:1570:9:",
         );
-        assert_eq!(got, "thread 'a' panicked at crates/tui/src/commands/mod.rs:1570:9:");
+        assert_eq!(
+            got,
+            "thread 'a' panicked at crates/tui/src/commands/mod.rs:1570:9:"
+        );
     }
 
     #[test]

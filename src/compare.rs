@@ -57,7 +57,11 @@ pub fn compare(head: &Failures, base: &Failures) -> Comparison {
         Verdict::NewFailures
     };
 
-    Comparison { tests, signatures, verdict }
+    Comparison {
+        tests,
+        signatures,
+        verdict,
+    }
 }
 
 #[cfg(test)]
@@ -108,7 +112,10 @@ mod tests {
         let base = failures(&["a::b", "a::flaky"], &[]);
         let got = compare(&head, &base);
         assert_eq!(got.verdict, Verdict::SameAsBase);
-        assert_eq!(got.tests.only_base.iter().collect::<Vec<_>>(), vec!["a::flaky"]);
+        assert_eq!(
+            got.tests.only_base.iter().collect::<Vec<_>>(),
+            vec!["a::flaky"]
+        );
     }
 
     #[test]

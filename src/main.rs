@@ -1,3 +1,104 @@
-fn main() {
-    println!("ci-blame");
+use anyhow::{bail, Context, Result};
+use ci_blame::compare::{compare, Comparison, Verdict};
+use ci_blame::extract::extract;
+use ci_blame::gh;
+use clap::Parser;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+/// Decide whether a red CI check came from your branch or was already failing
+/// on the branch you are merging into.
+#[derive(Parser)]
+#[command(version, about, long_about = None)]
+struct Args {
+    /// Repository as owner/name, e.g. rust-lang/rust.
+    #[arg(requires = "pr")]
+    repo: Option<String>,
+
+    /// Pull request number.
+    pr: Option<u64>,
+
+    /// Compare two job logs already on disk instead of asking GitHub.
+    #[arg(long, value_name = "FILE", requires = "base_log")]
+    head_log: Option<PathBuf>,
+
+    /// The base branch's log, for use with --head-log.
+    #[arg(long, value_name = "FILE")]
+    base_log: Option<PathBuf>,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+
+    if let (Some(head), Some(base)) = (&args.head_log, &args.base_log) {
+        let head = std::fs::read_to_string(head)
+            .with_context(|| format!("could not read {}", head.display()))?;
+        let base = std::fs::read_to_string(base)
+            .with_context(|| format!("could not read {}", base.display()))?;
+        report(&compare(&extract(&head), &extract(&base)));
+        return Ok(());
+    }
+
+    let (Some(repo), Some(pr)) = (args.repo, args.pr) else {
+        bail!("give a repository and a pull request number, or --head-log and --base-log");
+    };
+
+    let (head_sha, base_branch) = gh::pull_request(&repo, pr)?;
+    let failing = gh::failed_jobs_for_commit(&repo, &head_sha)?;
+    if failing.is_empty() {
+        println!("Nothing is failing on {repo}#{pr}.");
+        return Ok(());
+    }
+
+    for job in &failing {
+        println!("=== {} ===", job.name);
+        let base_jobs = gh::failed_jobs_on_branch(&repo, &base_branch, &job.name)?;
+        let Some(base_job) = base_jobs.first() else {
+            println!(
+                "  `{}` is not failing on the most recent finished run of {base_branch}, \
+                 so this one is yours to explain.\n",
+                job.name
+            );
+            continue;
+        };
+
+        let head = extract(&gh::job_log(&repo, job.id)?);
+        let base = extract(&gh::job_log(&repo, base_job.id)?);
+        report(&compare(&head, &base));
+    }
+    Ok(())
+}
+
+fn report(c: &Comparison) {
+    match c.verdict {
+        Verdict::BaseWasGreen => {
+            println!("  The base branch is green here, so this failure is yours to explain.");
+        }
+        Verdict::SameAsBase => {
+            println!(
+                "  Already failing on the base branch: {} test(s) and {} panic signature(s), \
+                 with nothing failing here that is not also failing there.",
+                c.tests.shared.len(),
+                c.signatures.shared.len()
+            );
+        }
+        Verdict::NewFailures => {
+            println!("  These failures do not happen on the base branch:");
+            list("test", &c.tests.only_head);
+            list("signature", &c.signatures.only_head);
+        }
+    }
+    if !c.tests.only_base.is_empty() {
+        println!(
+            "  ({} failing test(s) on the base branch do not reproduce here.)",
+            c.tests.only_base.len()
+        );
+    }
+    println!();
+}
+
+fn list(label: &str, items: &BTreeSet<String>) {
+    for item in items {
+        println!("    {label}: {item}");
+    }
 }
