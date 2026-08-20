@@ -17,6 +17,7 @@ struct Patterns {
     duration: Regex,
     progress: Regex,
     finished_in: Regex,
+    runner_workspace: Regex,
     unix_temp: Regex,
     windows_temp: Regex,
     hex_address: Regex,
@@ -36,6 +37,14 @@ fn patterns() -> &'static Patterns {
         progress: Regex::new(r"\(\s*\d+/\d+\)").unwrap(),
         // libtest prints `finished in 0.43s`.
         finished_in: Regex::new(r"finished in \d+\.\d+s").unwrap(),
+        // Actions checks a repository out at `<work>/<repo>/<repo>`, and test
+        // frameworks that print absolute paths carry that prefix into the log.
+        // It says nothing about the failure, and dropping it makes a path read
+        // the same as the one `cargo` prints relative to the repository root.
+        runner_workspace: Regex::new(
+            r"(?i)(?:/home/runner/work|/users/runner/work|[a-z]:[\\/]a)[\\/][^\\/\s]+[\\/][^\\/\s]+[\\/]",
+        )
+        .unwrap(),
         // macOS `TMPDIR` lives under `/var/folders`, which is a symlink to
         // `/private/var/folders`, so the same directory prints both ways.
         unix_temp: Regex::new(
@@ -60,6 +69,7 @@ pub fn normalize_line(line: &str) -> String {
     let line = p.duration.replace_all(&line, "");
     let line = p.progress.replace_all(&line, "");
     let line = p.finished_in.replace_all(&line, "finished");
+    let line = p.runner_workspace.replace_all(&line, "");
     let line = p.unix_temp.replace_all(&line, "<TMP>");
     let line = p.windows_temp.replace_all(&line, "<TMP>");
     let line = p.hex_address.replace_all(&line, "<ADDR>");
@@ -127,6 +137,24 @@ mod tests {
             got,
             "thread 'a' panicked at crates/tui/src/commands/mod.rs:1570:9:"
         );
+    }
+
+    #[test]
+    fn drops_the_runner_checkout_prefix() {
+        // node:test reports an absolute path; cargo reports a relative one.
+        // The same file should read the same way either side of that.
+        let got = normalize_line(
+            "location: '/home/runner/work/CodeWhale/CodeWhale/crates/tui/tests/client.test.mjs:355:1'",
+        );
+        assert_eq!(got, "location: 'crates/tui/tests/client.test.mjs:355:1'");
+    }
+
+    #[test]
+    fn drops_the_runner_checkout_prefix_on_macos_and_windows() {
+        let mac = normalize_line("/Users/runner/work/repo/repo/crates/a/src/x.rs:1:1");
+        assert_eq!(mac, "crates/a/src/x.rs:1:1");
+        let win = normalize_line(r"D:\a\repo\repo\crates\a\src\x.rs:1:1");
+        assert_eq!(win, r"crates\a\src\x.rs:1:1");
     }
 
     #[test]

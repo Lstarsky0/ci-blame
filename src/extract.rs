@@ -6,9 +6,14 @@
 //! you want in a summary, but they are coarse: the same test can fail on your
 //! branch and on the base branch for unrelated reasons.
 //!
-//! *Panic signatures* — the `file:line:col` a panic came from plus the first
-//! lines of its message — answer "did they fail the same way?". An empty set
-//! difference on signatures is much stronger evidence than one on names.
+//! *Failure signatures* — where a failure came from plus the start of its
+//! message — answer "did they fail the same way?". An empty set difference on
+//! signatures is much stronger evidence than one on names.
+//!
+//! Not every red job is a failed test. A job that dies on a compile error or a
+//! denied lint has no test names at all, and reading nothing out of it would be
+//! reported as "green" by the comparison. Compiler diagnostics are collected as
+//! signatures for exactly that reason.
 
 use crate::normalize::normalize_line;
 use regex::Regex;
@@ -39,6 +44,14 @@ struct Patterns {
     panic: Regex,
     /// A plausible `module::path::test_name`, used inside a `failures:` block.
     test_path: Regex,
+    /// TAP: `not ok 15 - the test description`
+    tap_not_ok: Regex,
+    /// The `location: 'file.mjs:355:1'` field of a TAP failure's YAML block.
+    tap_location: Regex,
+    /// rustc and clippy: `error[E0432]: unresolved import` / `error: message`
+    diagnostic: Regex,
+    /// The ` --> src/lib.rs:1:5` that follows a diagnostic, once normalized.
+    diagnostic_location: Regex,
 }
 
 fn patterns() -> &'static Patterns {
@@ -52,6 +65,10 @@ fn patterns() -> &'static Patterns {
         libtest: Regex::new(r"^test (\S+) \.\.\. FAILED$").unwrap(),
         panic: Regex::new(r"^thread '[^']*' panicked at ([^\s]+:\d+:\d+):$").unwrap(),
         test_path: Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)+$").unwrap(),
+        tap_not_ok: Regex::new(r"^not ok \d+ - (.+)$").unwrap(),
+        tap_location: Regex::new(r"^location: '(.+)'$").unwrap(),
+        diagnostic: Regex::new(r"^error(\[E\d+\])?: (.+)$").unwrap(),
+        diagnostic_location: Regex::new(r"^--> (\S+:\d+:\d+)$").unwrap(),
     })
 }
 
@@ -66,10 +83,73 @@ const SIGNATURE_CONTEXT_LINES: usize = 3;
 /// the rest is only noise for this purpose.
 const SIGNATURE_CONTEXT_CHARS: usize = 200;
 
+/// How far past a TAP `not ok` line its YAML detail block is searched.
+const TAP_BLOCK_LINES: usize = 12;
+
+/// How far past a diagnostic its ` --> file:line:col` is searched.
+const DIAGNOSTIC_LOCATION_LINES: usize = 3;
+
+/// Error lines that restate a count rather than name a failure.
+///
+/// `could not compile \`x\` (lib) due to 2 previous errors` changes text every
+/// time the number of errors changes, so two runs of the same broken build can
+/// disagree while two runs of different broken builds can agree. The errors it
+/// summarises are already collected individually.
+const DERIVED_ERRORS: &[&str] = &[
+    "could not compile",
+    "aborting due to",
+    "build failed",
+    "process didn't exit successfully",
+];
+
 fn truncate_chars(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         None => s.to_string(),
         Some((byte, _)) => format!("{}…", &s[..byte]),
+    }
+}
+
+/// The identity of a TAP failure, read out of the YAML block beneath it.
+///
+/// The `not ok <n>` number is deliberately not part of it: it is a position in
+/// the file, so inserting a test above renames every failure below it.
+fn tap_signature(lines: &[String], not_ok_at: usize) -> Option<String> {
+    let p = patterns();
+    let end = (not_ok_at + 1 + TAP_BLOCK_LINES).min(lines.len());
+    let mut location = None;
+    let mut message = None;
+
+    for i in (not_ok_at + 1)..end {
+        let line = &lines[i];
+        if line.starts_with("ok ") || line.starts_with("not ok ") {
+            break;
+        }
+        if let Some(c) = p.tap_location.captures(line) {
+            location = Some(c[1].to_string());
+        }
+        if message.is_none() {
+            if let Some(rest) = line.strip_prefix("error: ") {
+                // `error: |-` introduces a YAML block scalar; the message is on
+                // the line after it.
+                message = Some(match rest {
+                    "|-" | "|" => lines.get(i + 1).cloned().unwrap_or_default(),
+                    other => other.to_string(),
+                });
+            }
+        }
+    }
+
+    match (location, message) {
+        (None, None) => None,
+        (loc, msg) => Some(truncate_chars(
+            &[loc, msg]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | "),
+            SIGNATURE_CONTEXT_CHARS,
+        )),
     }
 }
 
@@ -115,6 +195,48 @@ pub fn extract(log: &str) -> Failures {
                 signature.push_str(&truncate_chars(&context.join(" "), SIGNATURE_CONTEXT_CHARS));
             }
             out.signatures.insert(signature);
+        }
+
+        if let Some(c) = p.tap_not_ok.captures(line) {
+            let name = c[1].trim();
+            // A TAP directive marks a result that is not a failure: `# SKIP`
+            // means the test never ran, `# TODO` that it is expected to fail.
+            let directive = name.split(" # ").nth(1).map(str::to_ascii_uppercase);
+            let excused = directive
+                .as_deref()
+                .is_some_and(|d| d.starts_with("SKIP") || d.starts_with("TODO"));
+            if !excused {
+                out.tests.insert(name.to_string());
+                if let Some(sig) = tap_signature(&lines, i) {
+                    out.signatures.insert(sig);
+                }
+            }
+        }
+
+        if let Some(c) = p.diagnostic.captures(line) {
+            let code = c.get(1).map_or("", |m| m.as_str());
+            let message = c[2].trim();
+            let derived = DERIVED_ERRORS.iter().any(|d| message.starts_with(d));
+            // `error: |-` heads a YAML block inside a TAP failure rather than
+            // naming one; the message it introduces is read as part of that.
+            let yaml_header = matches!(message, "|-" | "|");
+            if !derived && !yaml_header {
+                let end = (i + 1 + DIAGNOSTIC_LOCATION_LINES).min(lines.len());
+                let location = (i + 1..end)
+                    .find_map(|j| p.diagnostic_location.captures(&lines[j]))
+                    .map(|c| c[1].to_string());
+                let mut signature = String::new();
+                if let Some(location) = location {
+                    signature.push_str(&location);
+                    signature.push_str(" | ");
+                }
+                signature.push_str("error");
+                signature.push_str(code);
+                signature.push_str(": ");
+                signature.push_str(message);
+                out.signatures
+                    .insert(truncate_chars(&signature, SIGNATURE_CONTEXT_CHARS));
+            }
         }
     }
     out
@@ -216,6 +338,114 @@ index out of bounds";
         let log = format!("thread 'a' panicked at src/x.rs:1:1:\n{}", "字".repeat(500));
         let sig = extract(&log).signatures.into_iter().next().unwrap();
         assert!(sig.ends_with('…'), "{sig}");
+    }
+
+    #[test]
+    fn reads_a_tap_failure_and_where_it_came_from() {
+        // Shape taken from a real node:test job on GitHub Actions.
+        let log = "\
+# Subtest: registers the full emitted Runtime vocabulary
+not ok 15 - registers the full emitted Runtime vocabulary
+  ---
+  duration_ms: 9.653754
+  location: '/home/runner/work/CodeWhale/CodeWhale/crates/tui/tests/client.test.mjs:355:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    Expected values to be strictly deep-equal:
+  code: 'ERR_ASSERTION'
+  ...";
+        let got = extract(log);
+        assert_eq!(
+            got.tests.iter().collect::<Vec<_>>(),
+            vec!["registers the full emitted Runtime vocabulary"]
+        );
+        assert_eq!(
+            got.signatures.iter().collect::<Vec<_>>(),
+            vec![
+                "crates/tui/tests/client.test.mjs:355:1 | Expected values to be strictly deep-equal:"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_passing_tap_line_is_not_a_failure() {
+        let log = "ok 14 - uses the stream predecessor cursor to detect real gaps";
+        assert!(extract(log).is_empty(), "{:?}", extract(log));
+    }
+
+    #[test]
+    fn a_tap_result_excused_by_a_directive_is_not_a_failure() {
+        // TAP says `# TODO` marks an expected failure and `# SKIP` one that
+        // never ran. Neither is something a branch broke.
+        let log = "\
+not ok 3 - windows path handling # TODO not implemented yet
+not ok 4 - needs a display # SKIP no X server";
+        assert!(extract(log).is_empty(), "{:?}", extract(log));
+    }
+
+    #[test]
+    fn the_tap_result_number_is_not_part_of_the_identity() {
+        // Inserting a test above this one renumbers it. If the number were part
+        // of the identity, every later test would read as a brand new failure.
+        let before = extract("not ok 3 - the same assertion");
+        let after = extract("not ok 15 - the same assertion");
+        assert_eq!(before.tests, after.tests);
+    }
+
+    #[test]
+    fn reads_a_compiler_diagnostic_and_its_location() {
+        // A job that dies here has no test names at all, so without this the
+        // log parses as empty and the comparison calls it green.
+        let log = "\
+error[E0432]: unresolved import `std::collections::HashMapp`
+ --> src/lib.rs:1:5
+  |
+1 | use std::collections::HashMapp;";
+        let got = extract(log);
+        assert!(got.tests.is_empty());
+        assert_eq!(
+            got.signatures.iter().collect::<Vec<_>>(),
+            vec!["src/lib.rs:1:5 | error[E0432]: unresolved import `std::collections::HashMapp`"]
+        );
+    }
+
+    #[test]
+    fn reads_a_lint_denied_by_d_warnings() {
+        let log = "\
+error: writing `&Vec` instead of `&[_]` involves a new object
+ --> src/lib.rs:1:13";
+        let got = extract(log);
+        assert_eq!(
+            got.signatures.iter().collect::<Vec<_>>(),
+            vec!["src/lib.rs:1:13 | error: writing `&Vec` instead of `&[_]` involves a new object"]
+        );
+    }
+
+    #[test]
+    fn an_error_count_summary_is_not_a_failure_identity() {
+        // cargo restates how many errors it saw. The count moves whenever any
+        // unrelated error is added or fixed, so two runs of the same broken
+        // build would disagree and two different ones could agree.
+        let one = extract("error: could not compile `x` (lib) due to 1 previous error");
+        let two = extract("error: could not compile `x` (lib) due to 2 previous errors");
+        assert!(one.is_empty(), "{:?}", one.signatures);
+        assert_eq!(one.signatures, two.signatures);
+    }
+
+    #[test]
+    fn a_yaml_block_header_is_not_read_as_a_diagnostic() {
+        // `error: |-` inside a TAP block looks like a compiler error to a
+        // line-at-a-time reader, but names nothing.
+        let log = "\
+not ok 1 - a test
+  error: |-
+    the real message";
+        let got = extract(log);
+        assert_eq!(
+            got.signatures.iter().collect::<Vec<_>>(),
+            vec!["the real message"],
+            "the block header itself must not become a signature"
+        );
     }
 
     #[test]
