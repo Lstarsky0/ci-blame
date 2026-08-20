@@ -26,7 +26,7 @@ impl Split {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// The base branch was green, so everything red here is new.
+    /// Nothing failed in the base log, so everything red here is new.
     BaseWasGreen,
     /// Every failure here also happens on the base branch.
     SameAsBase,

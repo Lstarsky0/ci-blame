@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 pub struct Failures {
     /// Names of tests reported as failing, e.g. `commands::tests::dispatch`.
     pub tests: BTreeSet<String>,
-    /// Normalized panic signatures, e.g. `src/commands/mod.rs:1570:9 | left: None`.
+    /// Normalized failure signatures, e.g. `src/commands/mod.rs:1570:9 | left: None`.
     pub signatures: BTreeSet<String>,
 }
 

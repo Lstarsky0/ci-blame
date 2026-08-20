@@ -52,19 +52,37 @@ fn main() -> Result<()> {
 
     for job in &failing {
         println!("=== {} ===", job.name);
-        let base_jobs = gh::failed_jobs_on_branch(&repo, &base_branch, &job.name)?;
-        let Some(base_job) = base_jobs.first() else {
-            println!(
-                "  `{}` is not failing on the most recent finished run of {base_branch}, \
-                 so this one is yours to explain.\n",
+        match gh::base_job(&repo, &base_branch, &job.name)? {
+            gh::BaseJob::Failed(base_job) => {
+                let head = extract(&gh::job_log(&repo, job.id)?);
+                let base = extract(&gh::job_log(&repo, base_job.id)?);
+                if base.is_empty() {
+                    // Known red, but in a way this tool cannot name. Saying the
+                    // base is green here would be the worst answer available.
+                    println!(
+                        "  `{}` is failing on {base_branch} as well, but nothing in its log \
+                         parsed as a failure, so there is nothing to compare against.\n",
+                        job.name
+                    );
+                    continue;
+                }
+                report(&compare(&head, &base));
+            }
+            gh::BaseJob::Passed => println!(
+                "  `{}` ran on {base_branch} and passed, so this one is yours to explain.\n",
                 job.name
-            );
-            continue;
-        };
-
-        let head = extract(&gh::job_log(&repo, job.id)?);
-        let base = extract(&gh::job_log(&repo, base_job.id)?);
-        report(&compare(&head, &base));
+            ),
+            gh::BaseJob::NoEvidence(why) => println!(
+                "  `{}` is in {base_branch}'s most recent finished run, but {why}.\n  \
+                 That run says nothing either way -- compare a specific log with --base-log.\n",
+                job.name
+            ),
+            gh::BaseJob::Absent => println!(
+                "  No finished run of {base_branch} has a job called `{}`, so there is \
+                 nothing to compare against.\n",
+                job.name
+            ),
+        }
     }
     Ok(())
 }
@@ -72,11 +90,11 @@ fn main() -> Result<()> {
 fn report(c: &Comparison) {
     match c.verdict {
         Verdict::BaseWasGreen => {
-            println!("  The base branch is green here, so this failure is yours to explain.");
+            println!("  Nothing in the base log parsed as a failure, so this one is yours.");
         }
         Verdict::SameAsBase => {
             println!(
-                "  Already failing on the base branch: {} test(s) and {} panic signature(s), \
+                "  Already failing on the base branch: {} test(s) and {} failure signature(s), \
                  with nothing failing here that is not also failing there.",
                 c.tests.shared.len(),
                 c.signatures.shared.len()

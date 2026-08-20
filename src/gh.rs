@@ -66,7 +66,39 @@ struct ApiJob {
     id: u64,
     name: String,
     conclusion: Option<String>,
+    #[serde(default)]
+    steps: Vec<ApiStep>,
 }
+
+#[derive(Debug, Deserialize)]
+struct ApiStep {
+    conclusion: Option<String>,
+}
+
+/// What the base branch has to say about one job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaseJob {
+    /// It failed there too, so its log is worth comparing against.
+    Failed(Job),
+    /// It ran there and passed.
+    Passed,
+    /// It is in the run but says nothing either way. A job gated off by an
+    /// `if:` still reports a conclusion, and a job whose steps were all
+    /// skipped still reports `success` -- neither ran the tests.
+    NoEvidence(String),
+    /// No finished run of the branch has a job by this name.
+    Absent,
+}
+
+/// The share of skipped steps above which a `success` is not a real pass.
+///
+/// A gated job is not subtle about it. Measured on one repository's own runs:
+/// the job it skips for documentation-only changes skipped 17 of 20 steps and
+/// still reported success in six seconds, while the same workflow's macOS job
+/// on a real run skipped 6 of 23 and took fifty-two minutes. Plenty of steps
+/// are conditional on the platform, so the line has to sit well above zero;
+/// 26% against 85% leaves it room either side.
+const SKIPPED_STEP_MAJORITY: f64 = 0.5;
 
 fn gh(args: &[&str]) -> Result<String> {
     let out = Command::new("gh")
@@ -129,8 +161,12 @@ fn job_id_from_details_url(url: &str) -> Option<u64> {
     url.rsplit_once("/job/")?.1.split('/').next()?.parse().ok()
 }
 
-/// The failing jobs of the most recent finished workflow run on `branch`.
-pub fn failed_jobs_on_branch(repo: &str, branch: &str, workflow_job: &str) -> Result<Vec<Job>> {
+/// What the most recent finished run of `branch` says about `workflow_job`.
+///
+/// The first run that contains the job settles the question, whatever it says.
+/// Reading on past it in search of a failure would answer with a run from days
+/// ago and present it as the current state of the branch.
+pub fn base_job(repo: &str, branch: &str, workflow_job: &str) -> Result<BaseJob> {
     let page: RunPage = gh_json(&format!(
         "repos/{repo}/actions/runs?branch={branch}&per_page=30"
     ))?;
@@ -139,25 +175,46 @@ pub fn failed_jobs_on_branch(repo: &str, branch: &str, workflow_job: &str) -> Re
         .iter()
         .filter(|r| r.status == "completed")
     {
+        // A branch's runs span every workflow in the repository, so most of
+        // them have nothing to do with the job being looked for.
         let jobs: JobPage = gh_json(&format!(
             "repos/{repo}/actions/runs/{}/jobs?per_page=100",
             run.id
         ))?;
-        let matching: Vec<Job> = jobs
-            .jobs
-            .into_iter()
-            .filter(|j| j.name == workflow_job)
-            .filter(|j| j.conclusion.as_deref() == Some("failure"))
-            .map(|j| Job {
-                id: j.id,
-                name: j.name,
-            })
-            .collect();
-        if !matching.is_empty() {
-            return Ok(matching);
+        if let Some(job) = jobs.jobs.into_iter().find(|j| j.name == workflow_job) {
+            return Ok(classify(job));
         }
     }
-    Ok(Vec::new())
+    Ok(BaseJob::Absent)
+}
+
+fn classify(job: ApiJob) -> BaseJob {
+    match job.conclusion.as_deref() {
+        Some("failure") => BaseJob::Failed(Job {
+            id: job.id,
+            name: job.name,
+        }),
+        Some("success") => {
+            let total = job.steps.len();
+            let skipped = job
+                .steps
+                .iter()
+                .filter(|s| s.conclusion.as_deref() == Some("skipped"))
+                .count();
+            if total == 0 {
+                BaseJob::NoEvidence("it reported success without running a single step".into())
+            } else if skipped as f64 / total as f64 > SKIPPED_STEP_MAJORITY {
+                BaseJob::NoEvidence(format!(
+                    "{skipped} of its {total} steps were skipped, so it reported \
+                     success without doing the work"
+                ))
+            } else {
+                BaseJob::Passed
+            }
+        }
+        Some(other) => BaseJob::NoEvidence(format!("it concluded `{other}`")),
+        None => BaseJob::NoEvidence("it has no conclusion".into()),
+    }
 }
 
 /// The raw log of one job.
@@ -167,7 +224,88 @@ pub fn job_log(repo: &str, job_id: u64) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::job_id_from_details_url;
+    use super::{classify, job_id_from_details_url, ApiJob, BaseJob};
+
+    /// Build a job the way the API hands it over, so the shape is tested too.
+    fn job(conclusion: &str, steps: &[&str]) -> ApiJob {
+        let steps: Vec<_> = steps
+            .iter()
+            .map(|c| serde_json::json!({ "conclusion": c }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": 96322093882u64,
+            "name": "Test (ubuntu-latest)",
+            "conclusion": conclusion,
+            "steps": steps,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_failed_job_is_worth_comparing() {
+        assert!(matches!(
+            classify(job("failure", &["success", "failure"])),
+            BaseJob::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn a_job_that_ran_and_passed_is_a_pass() {
+        let steps = ["success"; 20];
+        assert_eq!(classify(job("success", &steps)), BaseJob::Passed);
+    }
+
+    #[test]
+    fn one_skipped_optional_step_is_still_a_pass() {
+        let mut steps = vec!["success"; 20];
+        steps[7] = "skipped";
+        assert_eq!(classify(job("success", &steps)), BaseJob::Passed);
+    }
+
+    #[test]
+    fn a_job_gated_off_by_a_change_filter_is_not_a_pass() {
+        // The real numbers from a repository that skips its test job for
+        // documentation-only changes: `success`, six seconds, and the only
+        // steps that ran were the runner's own setup and teardown.
+        let mut steps = vec!["skipped"; 20];
+        steps[0] = "success"; // Set up job
+        steps[18] = "success"; // a location check that is not a test
+        steps[19] = "success"; // Complete job
+        match classify(job("success", &steps)) {
+            BaseJob::NoEvidence(why) => assert!(why.contains("17 of its 20 steps"), "{why}"),
+            other => panic!("a gated job must not read as a pass: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_real_api_shape_of_a_gated_job_reads_as_no_evidence() {
+        // The response verbatim, so a change in what the API sends shows up
+        // here rather than as a confident wrong answer in the field.
+        let job: ApiJob =
+            serde_json::from_str(include_str!("../tests/fixtures/gated-job.json")).unwrap();
+        assert_eq!(job.conclusion.as_deref(), Some("success"));
+        match classify(job) {
+            BaseJob::NoEvidence(why) => assert!(why.contains("17 of its 20 steps"), "{why}"),
+            other => panic!("expected no evidence, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_job_skipped_whole_has_no_steps_and_no_evidence() {
+        // An `if:` that excludes the whole job reports this shape.
+        assert!(matches!(
+            classify(job("skipped", &[])),
+            BaseJob::NoEvidence(_)
+        ));
+    }
+
+    #[test]
+    fn a_cancelled_job_is_not_a_pass() {
+        assert!(matches!(
+            classify(job("cancelled", &["success", "success"])),
+            BaseJob::NoEvidence(_)
+        ));
+    }
 
     #[test]
     fn reads_the_job_id_out_of_a_details_url() {

@@ -16,7 +16,7 @@ different timestamps, different temp directories, different thread ids.
 ```console
 $ ci-blame Hmbown/CodeWhale 5520
 === Test (windows-latest) ===
-  Already failing on the base branch: 11 test(s) and 11 panic signature(s),
+  Already failing on the base branch: 11 test(s) and 11 failure signature(s),
   with nothing failing here that is not also failing there.
 ```
 
@@ -44,6 +44,13 @@ the same job on the most recent finished run of the base branch, and compares
 them. If a check is failing here but not there, it says so and names what is
 new.
 
+The base branch does not always have an answer, and when it doesn't you get
+told that rather than a guess. A job that was gated off by a change filter
+reports `success` without having run anything, and treating that as a green
+base is how you end up being blamed for something you didn't do. So there are
+four outcomes, not two: the base failed the same way, the base ran and passed,
+the base has the job but it didn't do any work, or the base has no such job.
+
 Two logs already on disk work too, which is handy when the runs you care about
 are not the latest ones:
 
@@ -59,10 +66,15 @@ Two things, because they answer different questions.
 the readable summary, but it is coarse: the same test can fail on your branch
 and on the base branch for completely unrelated reasons.
 
-**Panic signatures** — the `file:line:col` a panic came from, plus the start of
-its message — answer "did they fail the *same way*?". A branch whose test names
-all match the base but whose panic signatures do not is still guilty, and this
-is the case a name-only comparison quietly gets wrong.
+**Failure signatures** — where a failure came from plus the start of its
+message — answer "did they fail the *same way*?". A branch whose test names all
+match the base but whose signatures do not is still guilty, and this is the
+case a name-only comparison quietly gets wrong.
+
+Signatures come from panics, from TAP failures (`node --test` and friends),
+and from compiler and lint diagnostics. That last one matters more than it
+sounds: a job that dies on `error[E0432]` has no failing test names at all, so
+reading only tests would find nothing in it and call the branch green.
 
 Before comparing, both logs have the run-to-run noise stripped: runner
 timestamps, ANSI colour, thread ids, durations, hex addresses, and temporary
@@ -71,16 +83,21 @@ side of the `/var` symlink.
 
 ## Limits
 
-- Test output is read in `cargo test` and `cargo nextest` formats. Other
-  runners fall back to panic signatures only, which still works for anything
-  that panics but will not list test names.
+- Test names are read in `cargo test`, `cargo nextest` and TAP formats. Other
+  runners fall back to signatures only, which still works for anything that
+  panics or reports a diagnostic but will not list test names.
 - nextest's `LEAK` status is not treated as a failure, matching nextest's own
   default, since it marks a test that passed but left a handle behind.
-- Only the most recent finished run of the base branch is consulted. If the
-  base is intermittently red, compare specific logs with `--head-log` and
-  `--base-log` instead.
-- A green base branch is reported as such. It is not evidence that your branch
-  is at fault, only that you cannot hide behind the base.
+- "Didn't do any work" is decided by counting skipped steps, and a job that
+  skips more than half of them is not counted as a pass. A job that ran its
+  setup but skipped only the test step is below that line and will be read as
+  a pass, which is wrong; nothing in the API distinguishes a test step from
+  any other.
+- Only the most recent finished run of the base branch is consulted — the
+  first one containing the job, whatever it says. If the base is
+  intermittently red, compare specific logs with `--head-log` and `--base-log`.
+- A base branch with nothing failing in it is reported as such. That is not
+  evidence your branch is at fault, only that you cannot hide behind the base.
 
 ## License
 
