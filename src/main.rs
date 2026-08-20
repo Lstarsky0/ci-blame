@@ -35,7 +35,7 @@ fn main() -> Result<()> {
             .with_context(|| format!("could not read {}", head.display()))?;
         let base = std::fs::read_to_string(base)
             .with_context(|| format!("could not read {}", base.display()))?;
-        report(&compare(&extract(&head), &extract(&base)));
+        report(&compare(&extract(&head), &extract(&base)), None);
         return Ok(());
     }
 
@@ -52,7 +52,17 @@ fn main() -> Result<()> {
 
     for job in &failing {
         println!("=== {} ===", job.name);
-        match gh::base_job(&repo, &base_branch, &job.name)? {
+        // Judge the base branch as it stood when this build merged it, not as
+        // it stands now: a base that was broken for one minute is invisible
+        // from here otherwise, and its breakage gets billed to this branch.
+        let run = gh::run_context(&repo, job.run_id)?;
+        match gh::base_job(
+            &repo,
+            &base_branch,
+            run.workflow_id,
+            &job.name,
+            Some(&run.created_at),
+        )? {
             gh::BaseJob::Failed(base_job) => {
                 let head = extract(&gh::job_log(&repo, job.id)?);
                 let base = extract(&gh::job_log(&repo, base_job.id)?);
@@ -66,14 +76,27 @@ fn main() -> Result<()> {
                     );
                     continue;
                 }
-                report(&compare(&head, &base));
+                let comparison = compare(&head, &base);
+                let fixed_since = comparison.verdict == Verdict::SameAsBase
+                    && matches!(
+                        gh::base_job(&repo, &base_branch, run.workflow_id, &job.name, None)?,
+                        gh::BaseJob::Passed
+                    );
+                report(
+                    &comparison,
+                    fixed_since.then(|| {
+                        format!(
+                            "{base_branch} has been fixed since; re-run this check to clear it."
+                        )
+                    }),
+                );
             }
             gh::BaseJob::Passed => println!(
                 "  `{}` ran on {base_branch} and passed, so this one is yours to explain.\n",
                 job.name
             ),
             gh::BaseJob::NoEvidence(why) => println!(
-                "  `{}` is in {base_branch}'s most recent finished run, but {why}.\n  \
+                "  `{}` is in the run {base_branch} was on at the time, but {why}.\n  \
                  That run says nothing either way -- compare a specific log with --base-log.\n",
                 job.name
             ),
@@ -87,7 +110,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn report(c: &Comparison) {
+fn report(c: &Comparison, note: Option<String>) {
     match c.verdict {
         Verdict::BaseWasGreen => {
             println!("  Nothing in the base log parsed as a failure, so this one is yours.");
@@ -111,6 +134,9 @@ fn report(c: &Comparison) {
             "  ({} failing test(s) on the base branch do not reproduce here.)",
             c.tests.only_base.len()
         );
+    }
+    if let Some(note) = note {
+        println!("  {note}");
     }
     println!();
 }

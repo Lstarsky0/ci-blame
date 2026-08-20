@@ -13,6 +13,8 @@ use std::process::Command;
 pub struct Job {
     pub id: u64,
     pub name: String,
+    /// The workflow run it belongs to, needed to date it.
+    pub run_id: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,6 +56,21 @@ struct RunPage {
 struct WorkflowRun {
     id: u64,
     status: String,
+    created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunDetail {
+    created_at: String,
+    workflow_id: u64,
+}
+
+/// Where a failing job's own run sits: which workflow, and when it merged the
+/// base branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunContext {
+    pub workflow_id: u64,
+    pub created_at: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,48 +168,101 @@ pub fn failed_jobs_for_commit(repo: &str, sha: &str) -> Result<Vec<Job>> {
         .into_values()
         .filter(|r| r.conclusion.as_deref() == Some("failure"))
         .filter_map(|r| {
-            job_id_from_details_url(r.details_url.as_deref()?).map(|id| Job { id, name: r.name })
+            let (run_id, id) = ids_from_details_url(r.details_url.as_deref()?)?;
+            Some(Job {
+                id,
+                name: r.name,
+                run_id,
+            })
         })
         .collect())
 }
 
-/// A check run's `details_url` ends in `/job/<id>` for GitHub Actions.
-fn job_id_from_details_url(url: &str) -> Option<u64> {
-    url.rsplit_once("/job/")?.1.split('/').next()?.parse().ok()
+/// A GitHub Actions check run points at `/actions/runs/<run>/job/<job>`.
+///
+/// Checks from anywhere else point somewhere with no run and no log behind it.
+fn ids_from_details_url(url: &str) -> Option<(u64, u64)> {
+    let (before, after) = url.rsplit_once("/job/")?;
+    let run = before.rsplit_once("/runs/")?.1;
+    let job = after.split('/').next()?;
+    Some((run.parse().ok()?, job.parse().ok()?))
 }
 
-/// What the most recent finished run of `branch` says about `workflow_job`.
+/// The workflow a run belongs to, and when it was created.
+///
+/// The creation time is the moment a `pull_request` build merged the base
+/// branch, so it is the moment the base branch has to be judged at -- not now.
+pub fn run_context(repo: &str, run_id: u64) -> Result<RunContext> {
+    let run: RunDetail = gh_json(&format!("repos/{repo}/actions/runs/{run_id}"))?;
+    Ok(RunContext {
+        workflow_id: run.workflow_id,
+        created_at: run.created_at,
+    })
+}
+
+/// What a finished run of `branch` says about `workflow_job`.
 ///
 /// The first run that contains the job settles the question, whatever it says.
 /// Reading on past it in search of a failure would answer with a run from days
 /// ago and present it as the current state of the branch.
-pub fn base_job(repo: &str, branch: &str, workflow_job: &str) -> Result<BaseJob> {
+///
+/// `as_of` restricts this to runs that already existed at that moment. A
+/// `pull_request` build tests the merge of a branch with the base branch as it
+/// stood when the build was created, so a base branch that was broken then and
+/// fixed a minute later is the whole reason the check is red -- and asking
+/// whether the base is broken *now* gets that exactly backwards. Timestamps
+/// arrive as RFC 3339 in UTC, which sorts correctly as text.
+pub fn base_job(
+    repo: &str,
+    branch: &str,
+    workflow_id: u64,
+    workflow_job: &str,
+    as_of: Option<&str>,
+) -> Result<BaseJob> {
+    // Scoped to the one workflow the job belongs to. A branch's runs span every
+    // workflow in the repository, and asking for all of them means opening each
+    // one in turn just to discover it was never going to contain this job.
     let page: RunPage = gh_json(&format!(
-        "repos/{repo}/actions/runs?branch={branch}&per_page=30"
+        "repos/{repo}/actions/workflows/{workflow_id}/runs?branch={branch}&per_page=10{}",
+        created_before(as_of)
     ))?;
     for run in page
         .workflow_runs
         .iter()
         .filter(|r| r.status == "completed")
+        // Also enforced here rather than trusting the query alone: an API that
+        // quietly ignored an unrecognised filter would hand back this week's
+        // runs, and answering from those is worse than not answering.
+        .filter(|r| as_of.is_none_or(|t| r.created_at.as_str() <= t))
     {
-        // A branch's runs span every workflow in the repository, so most of
-        // them have nothing to do with the job being looked for.
         let jobs: JobPage = gh_json(&format!(
             "repos/{repo}/actions/runs/{}/jobs?per_page=100",
             run.id
         ))?;
         if let Some(job) = jobs.jobs.into_iter().find(|j| j.name == workflow_job) {
-            return Ok(classify(job));
+            return Ok(classify(job, run.id));
         }
     }
     Ok(BaseJob::Absent)
 }
 
-fn classify(job: ApiJob) -> BaseJob {
+/// The `created=<=<stamp>` query that limits runs to those already made.
+///
+/// Without it only the thirty most recent runs of the branch are visible, and
+/// a pull request opened last week has none of its own era among them.
+fn created_before(as_of: Option<&str>) -> String {
+    match as_of {
+        None => String::new(),
+        Some(stamp) => format!("&created=%3C%3D{}", stamp.replace(':', "%3A")),
+    }
+}
+
+fn classify(job: ApiJob, run_id: u64) -> BaseJob {
     match job.conclusion.as_deref() {
         Some("failure") => BaseJob::Failed(Job {
             id: job.id,
             name: job.name,
+            run_id,
         }),
         Some("success") => {
             let total = job.steps.len();
@@ -224,7 +294,7 @@ pub fn job_log(repo: &str, job_id: u64) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, job_id_from_details_url, ApiJob, BaseJob};
+    use super::{classify, ids_from_details_url, ApiJob, BaseJob};
 
     /// Build a job the way the API hands it over, so the shape is tested too.
     fn job(conclusion: &str, steps: &[&str]) -> ApiJob {
@@ -244,7 +314,7 @@ mod tests {
     #[test]
     fn a_failed_job_is_worth_comparing() {
         assert!(matches!(
-            classify(job("failure", &["success", "failure"])),
+            classify(job("failure", &["success", "failure"]), 1),
             BaseJob::Failed(_)
         ));
     }
@@ -252,14 +322,14 @@ mod tests {
     #[test]
     fn a_job_that_ran_and_passed_is_a_pass() {
         let steps = ["success"; 20];
-        assert_eq!(classify(job("success", &steps)), BaseJob::Passed);
+        assert_eq!(classify(job("success", &steps), 1), BaseJob::Passed);
     }
 
     #[test]
     fn one_skipped_optional_step_is_still_a_pass() {
         let mut steps = vec!["success"; 20];
         steps[7] = "skipped";
-        assert_eq!(classify(job("success", &steps)), BaseJob::Passed);
+        assert_eq!(classify(job("success", &steps), 1), BaseJob::Passed);
     }
 
     #[test]
@@ -271,7 +341,7 @@ mod tests {
         steps[0] = "success"; // Set up job
         steps[18] = "success"; // a location check that is not a test
         steps[19] = "success"; // Complete job
-        match classify(job("success", &steps)) {
+        match classify(job("success", &steps), 1) {
             BaseJob::NoEvidence(why) => assert!(why.contains("17 of its 20 steps"), "{why}"),
             other => panic!("a gated job must not read as a pass: {other:?}"),
         }
@@ -284,7 +354,7 @@ mod tests {
         let job: ApiJob =
             serde_json::from_str(include_str!("../tests/fixtures/gated-job.json")).unwrap();
         assert_eq!(job.conclusion.as_deref(), Some("success"));
-        match classify(job) {
+        match classify(job, 1) {
             BaseJob::NoEvidence(why) => assert!(why.contains("17 of its 20 steps"), "{why}"),
             other => panic!("expected no evidence, got {other:?}"),
         }
@@ -294,7 +364,7 @@ mod tests {
     fn a_job_skipped_whole_has_no_steps_and_no_evidence() {
         // An `if:` that excludes the whole job reports this shape.
         assert!(matches!(
-            classify(job("skipped", &[])),
+            classify(job("skipped", &[]), 1),
             BaseJob::NoEvidence(_)
         ));
     }
@@ -302,24 +372,53 @@ mod tests {
     #[test]
     fn a_cancelled_job_is_not_a_pass() {
         assert!(matches!(
-            classify(job("cancelled", &["success", "success"])),
+            classify(job("cancelled", &["success", "success"]), 1),
             BaseJob::NoEvidence(_)
         ));
     }
 
     #[test]
-    fn reads_the_job_id_out_of_a_details_url() {
+    fn reads_the_run_and_job_ids_out_of_a_details_url() {
         let url = "https://github.com/o/r/actions/runs/32335538749/job/96324305101";
-        assert_eq!(job_id_from_details_url(url), Some(96324305101));
+        assert_eq!(ids_from_details_url(url), Some((32335538749, 96324305101)));
     }
 
     #[test]
-    fn a_check_that_is_not_an_actions_job_has_no_job_id() {
+    fn a_check_that_is_not_an_actions_job_has_no_ids() {
         // Third-party checks (GitGuardian, Codecov, ...) point somewhere else
         // entirely, and there is no log for this tool to fetch.
         assert_eq!(
-            job_id_from_details_url("https://dashboard.gitguardian.com"),
+            ids_from_details_url("https://dashboard.gitguardian.com"),
             None
         );
+    }
+
+    #[test]
+    fn the_run_query_is_unfiltered_without_a_cutoff() {
+        assert_eq!(super::created_before(None), "");
+    }
+
+    #[test]
+    fn the_run_query_escapes_the_cutoff() {
+        // `<=` and the colons in the stamp all have to survive as query text.
+        assert_eq!(
+            super::created_before(Some("2026-08-15T08:00:51Z")),
+            "&created=%3C%3D2026-08-15T08%3A00%3A51Z"
+        );
+    }
+
+    #[test]
+    fn run_timestamps_sort_as_text() {
+        // What the `as_of` filter rests on: GitHub returns RFC 3339 in UTC, so
+        // every stamp is the same width with the same `Z`, and text order is
+        // chronological order.
+        let mut stamps = [
+            "2026-08-20T08:03:03Z",
+            "2026-08-19T23:59:59Z",
+            "2026-08-20T07:51:44Z",
+        ];
+        stamps.sort_unstable();
+        assert_eq!(stamps[2], "2026-08-20T08:03:03Z");
+        assert!("2026-08-20T07:51:44Z" <= "2026-08-20T08:03:03Z");
     }
 }

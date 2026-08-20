@@ -40,9 +40,15 @@ ci-blame <owner/repo> <pr-number>
 ```
 
 It finds the checks currently failing on the pull request's head commit, finds
-the same job on the most recent finished run of the base branch, and compares
-them. If a check is failing here but not there, it says so and names what is
-new.
+the same job on the base branch, and compares them. If a check is failing here
+but not there, it says so and names what is new.
+
+The base branch is judged as it stood when your build ran, not as it stands
+now. A `pull_request` build tests the merge of your branch with the base tip at
+the moment the build was created, so a base branch that was broken then and
+fixed a minute later is the entire reason your check is red — and asking
+whether the base is broken *now* answers the wrong question. If the base has
+been fixed since, it says that too, because then all you need is a re-run.
 
 The base branch does not always have an answer, and when it doesn't you get
 told that rather than a guess. A job that was gated off by a change filter
@@ -93,9 +99,12 @@ side of the `/var` symlink.
   setup but skipped only the test step is below that line and will be read as
   a pass, which is wrong; nothing in the API distinguishes a test step from
   any other.
-- Only the most recent finished run of the base branch is consulted — the
-  first one containing the job, whatever it says. If the base is
+- One run of the base branch is consulted: the most recent one that both
+  predates your build and contains the job, whatever it says. If the base is
   intermittently red, compare specific logs with `--head-log` and `--base-log`.
+- Every check costs a handful of API calls and, when both sides failed, two
+  job logs — which run to megabytes. A pull request with five red checks takes
+  the better part of a minute.
 - A base branch with nothing failing in it is reported as such. That is not
   evidence your branch is at fault, only that you cannot hide behind the base.
 
